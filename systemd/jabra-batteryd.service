@@ -1,0 +1,11 @@
+[Unit]
+Description=Jabra battery status daemon (writes ~/.cache/jabra-battery)
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/bin/jabra-batteryd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

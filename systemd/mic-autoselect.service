@@ -1,0 +1,14 @@
+[Unit]
+Description=Point the PulseAudio default source and sink at the right devices (speakers/webcam, or Jabra when off its cradle)
+After=graphical-session.target
+# Not a hard dependency: mic-autoselect reads the cache file jabra-batteryd
+# publishes, and copes with it being absent or stale.
+Wants=jabra-batteryd.service
+
+[Service]
+ExecStart=%h/bin/mic-autoselect
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# Print Jabra battery status from the daemon's cache (no hardware access).
+#
+# When the headset is asleep the base has no live link to it and cannot be made
+# to get one -- paging was implemented, measured at 0 successes in 38 attempts,
+# and removed (see SETUP.md). So a level that is not live is extrapolated from
+# the last real reading at the measured asleep drain rate, and reported as an
+# estimate. To get a real reading, use the headset or dock it.
+import json, os, sys
+
+CACHE = os.path.expanduser("~/.cache/jabra-battery")
+
+
+def human_age(seconds):
+    seconds = int(seconds)
+    if seconds < 90:
+        return "{}s".format(seconds)
+    if seconds < 5400:
+        return "{}m".format(seconds // 60)
+    if seconds < 172800:
+        return "{}h".format(seconds // 3600)
+    return "{}d".format(seconds // 86400)
+
+
+try:
+    with open(CACHE) as f:
+        d = json.load(f)
+except Exception:
+    print("jabra: no data (is jabra-batteryd running?)")
+    sys.exit(1)
+if not d.get("present"):
+    print("jabra: not connected")
+    sys.exit(0)
+level = d.get("level", 0)
+if d.get("stale"):
+    # Unlike the bar, which has room for one number, the CLI can show its work:
+    # the estimate, and the measurement it was extrapolated from.
+    est = d.get("est", level)
+    print("jabra: ~{}% (estimated; asleep since a real reading of {}% {} ago)".format(
+        est, level, human_age(d.get("age_s", 0))))
+    sys.exit(0)
+if d.get("low") and not d.get("charging"):
+    # batteryLow is the base's own alarm and the only hardware-anchored signal
+    # it emits. The percentage is a counter the base ticks on a timer, and it
+    # can lag the alarm badly -- on 2026-08-01 the alarm fired while the counter
+    # still read 58%, then snapped to 5% a second later. So the alarm leads and
+    # the number is labelled as what it is rather than presented as a reading.
+    print("jabra: LOW (counter says {}%)".format(level))
+    sys.exit(0)
+print("jabra: {}% ({})".format(level, "charging" if d.get("charging") else "discharging"))

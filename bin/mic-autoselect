@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Keeps the PulseAudio default source AND sink pointed at the right devices.
+
+Output (added 2026-11-05)
+-------------------------
+The speakers (Fosi DAC via the USB SPDIF adapter) are the default output. The
+Jabra wins only while the headset is off its cradle. Dock edges only: unlike the
+mic, the battery cache's `stale` flag is ignored here, because PulseAudio moves
+running streams when the default sink changes, and a flaky stale reading would
+yank a call from the headset to the speakers.
+
+  - undock: remember the current output (if it is not the Jabra), switch to Jabra
+  - dock:   restore that remembered output if present, else the speakers
+  - while docked, the Jabra is never left as the default (PulseAudio picks it as
+    a fallback, and once it is the *configured* default it sticks across KVM
+    switches); any other manual choice (HDMI, ...) is left alone.
+
+Input
+-----
+Keeps the PulseAudio default source pointed at the right microphone.
+
+The rule
+--------
+The webcam mic (Logitech BRIO) is the default. The Jabra Engage 75 headset mic
+wins only while the headset is actually off its cradle *and* awake -- i.e. in
+Alex's hand or on his head, not parked on the base.
+
+Why the default source is the thing being set
+---------------------------------------------
+Claude Code's voice input has no microphone setting. On Linux it records through
+its native NAPI capture module, falling back to `arecord -f S16_LE -r 16000 -c 1
+-t raw -q -` (SoX is not installed here, so the `rec` path never runs). Neither
+passes a device: `arecord` gets no `-D`, so both open ALSA `default`, which on
+this box is the PulseAudio plugin from /usr/share/alsa/alsa.conf.d/pulse.conf.
+The PulseAudio default source is therefore the only lever, and it is a good one
+-- every other app follows it too.
+
+Both recording paths spawn fresh on each hold of the voice key, so setting the
+default source is enough; there is no need to move streams that are already
+running, and doing so would yank the mic out from under a call in progress.
+
+Why dock state is tracked rather than asked for
+-----------------------------------------------
+There is no docked flag in the Jabra SDK. `Jabra_BatteryStatus` exposes only
+levelInPercent, charging and batteryLow, and `charging` is false BOTH when the
+headset is in use and when it is sitting full in the cradle (jabra-battery
+SETUP.md, "The clincher"). So `charging` cannot answer the question on its own:
+true proves docked, false proves nothing.
+
+The base does emit the transition on its vendor HID channel. Measured
+2026-09-10, both edges, byte-identical apart from one nibble:
+
+    docked    05 00 01 00 08 0d 01 01 0a 8c   (and telephony 04 00 / 02 00)
+    undocked  05 00 01 00 08 0d 02 01 0a 8c   (and telephony 04 08 / 02 04)
+
+`0d 01` / `0d 02` is what this daemon watches. These are edges only -- the base
+answers GET_REPORT with zero bytes on every report id, input and feature alike,
+so the level cannot be polled -- which is why the state is persisted to disk and
+reloaded at startup.
+
+Reading hidraw does not disturb jabra-batteryd. That daemon owns the libjabra
+SDK handle and holds the USB device through libusb; this one only ever reads the
+kernel's hidraw character device, and never transmits, which keeps the
+"only ever reads" property SETUP.md established for the base.
+"""
+
+import argparse
+import errno
+import glob
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+CACHE = os.path.expanduser("~/.cache/jabra-battery")
+STATE_DIR = os.path.expanduser("~/.local/state/mic-autoselect")
+STATE = os.path.join(STATE_DIR, "state.json")
+
+# Matched against PulseAudio source names. Prefixes, not whole names: the
+# trailing "-03.analog-stereo" carries the ALSA card index, which moves when the
+# KVM re-enumerates the hub. The vendor+serial part does not.
+BRIO_PREFIX = "alsa_input.usb-046d_Logitech_BRIO_"
+JABRA_PREFIX = "alsa_input.usb-GN_Audio_A_S_Jabra_Engage_75_"
+
+SPEAKER_SINK_PREFIX = "alsa_output.usb-Generic_USB_SPDIF_Adapter_"
+JABRA_SINK_PREFIX = "alsa_output.usb-GN_Audio_A_S_Jabra_Engage_75_"
+
+JABRA_VID, JABRA_PID = "0B0E", "111E"
+
+# udev applies the plugdev group a few ms after the hidraw node appears; retry
+# opening no faster than this (it used to spin and log ~45 EACCES per replug).
+HID_REOPEN_S = 1.0
+
+# Vendor HID dock events. Index 5 is the group, index 6 the state.
+DOCK_GROUP = 0x0D
+DOCK_DOCKED, DOCK_UNDOCKED = 0x01, 0x02
+
+CACHE_POLL_S = 1.0
+# Backstop re-read of the source list, in case something outside this daemon
+# changes the default (pavucontrol, a stray pactl) or a device appears without
+# pactl subscribe reaching us.
+RESYNC_S = 10.0
+
+
+def log(msg):
+    print("[{}] {}".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+# ---------------------------------------------------------------- persistence
+
+def load_state():
+    """Last known (dock state, output to restore on dock).
+
+    Default True (docked) when nothing is on disk: the safe direction, since
+    docked means the BRIO wins, which is the requested default. A wrong guess
+    self-corrects the moment the headset is next touched.
+    """
+    try:
+        with open(STATE) as f:
+            d = json.load(f)
+        return bool(d["docked"]), d.get("prev_sink")
+    except Exception:
+        return True, None
+
+
+def save_state(docked, prev_sink=None):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"docked": bool(docked), "prev_sink": prev_sink,
+                       "epoch": int(time.time())}, f)
+        os.replace(tmp, STATE)
+    except OSError as e:
+        log("could not persist state: {}".format(e))
+
+
+# ------------------------------------------------------------------- hardware
+
+def find_jabra_hidraw():
+    """Locate the base's hidraw node by USB id, not by number.
+
+    hidrawN is not stable here: the KVM re-enumerates the whole hub, and the
+    base has come back as hidraw6 and as hidraw2 within one session.
+    """
+    for sysdir in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            uevent = open(os.path.join(sysdir, "device/uevent")).read()
+        except OSError:
+            continue
+        if JABRA_VID in uevent and JABRA_PID in uevent:
+            return "/dev/" + os.path.basename(sysdir)
+    return None
+
+
+def read_battery_cache():
+    """jabra-batteryd's published state, or None if it has nothing."""
+    try:
+        with open(CACHE) as f:
+            d = json.load(f)
+    except Exception:
+        return None
+    if not d.get("present"):
+        return None
+    return d
+
+
+def pactl(*args):
+    try:
+        out = subprocess.run(["pactl"] + list(args), capture_output=True,
+                             text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("pactl {} failed: {}".format(" ".join(args), e))
+        return None
+    if out.returncode != 0:
+        log("pactl {} -> rc={} {}".format(" ".join(args), out.returncode,
+                                          out.stderr.strip()))
+        return None
+    return out.stdout
+
+
+def list_sources():
+    """Real capture sources, newest-listed last. Monitors are not microphones."""
+    txt = pactl("list", "sources", "short")
+    if txt is None:
+        return []
+    names = []
+    for line in txt.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2 and not fields[1].endswith(".monitor"):
+            names.append(fields[1].strip())
+    return names
+
+
+def list_sinks():
+    txt = pactl("list", "sinks", "short")
+    if txt is None:
+        return []
+    return [f[1].strip() for f in (l.split("\t") for l in txt.splitlines())
+            if len(f) >= 2]
+
+
+def choose_sink(sinks, docked, current, prev_sink):
+    """Which sink should be default, or None to leave the default alone."""
+    jabra = first_with_prefix(sinks, JABRA_SINK_PREFIX)
+    speakers = first_with_prefix(sinks, SPEAKER_SINK_PREFIX)
+    if not docked:
+        if jabra:
+            return jabra, "headset off cradle"
+        return None, "headset off cradle but no Jabra sink"
+    on_jabra = current is not None and current.startswith(JABRA_SINK_PREFIX)
+    if current in sinks and not on_jabra:
+        return current, "docked; keeping current output"
+    if prev_sink and prev_sink in sinks and not prev_sink.startswith(JABRA_SINK_PREFIX):
+        return prev_sink, "docked; restoring output from before undock"
+    if speakers:
+        return speakers, "docked; speakers"
+    return None, "docked; speakers absent"
+
+
+def first_with_prefix(names, prefix):
+    """First real capture source matching prefix.
+
+    The .monitor check is redundant with list_sources today -- and monitors are
+    named after outputs, so one could not share these prefixes anyway -- but
+    choose() is also called with lists this module did not build, and a monitor
+    selected as the default source records the speakers, silently, which is a
+    bad enough failure to be worth two lines.
+    """
+    for n in names:
+        if n.startswith(prefix) and not n.endswith(".monitor"):
+            return n
+    return None
+
+
+# -------------------------------------------------------------------- the rule
+
+def choose(names, docked, stale, jabra_known):
+    """Which source should be default, or None to leave the default alone.
+
+    The headset wins only when it is off the cradle AND has a live link. A stale
+    reading means the base has lost contact because the headset's DECT radio has
+    gone to sleep (SETUP.md, "No-contact readings"), which means it is lying
+    somewhere unused -- off the cradle, but not on his head either. The webcam is
+    the better microphone in that case, and it is the requested default anyway.
+    """
+    brio = first_with_prefix(names, BRIO_PREFIX)
+    jabra = first_with_prefix(names, JABRA_PREFIX)
+
+    in_use = jabra is not None and jabra_known and not docked and not stale
+    if in_use:
+        return jabra, "headset off cradle and awake"
+    if brio:
+        return brio, "webcam (headset {})".format(
+            "docked" if docked else ("asleep" if stale else "absent"))
+    if jabra:
+        return jabra, "no webcam; headset is the only mic"
+    return None, "no webcam and no headset"
+
+
+class Selector:
+    def __init__(self, dry_run=False):
+        self.dry_run = dry_run
+        self.docked, self.prev_sink = load_state()
+        self.last_sink_reason = None
+        # False until the battery cache or a dock event has actually told us
+        # something. Without it, a missing jabra-batteryd would read as "awake".
+        self.jabra_known = False
+        self.stale = False
+        self.applied = None
+        self.last_reason = None
+
+    def refresh_battery(self):
+        d = read_battery_cache()
+        if d is None:
+            self.jabra_known = False
+            self.stale = False
+            return
+        self.jabra_known = True
+        self.stale = bool(d.get("stale"))
+        # charging proves the cradle even if no dock event was ever seen -- the
+        # startup case, and the case where an event was missed across a KVM
+        # re-enumeration. The converse does not hold, so false is ignored here
+        # and left to the dock events.
+        if d.get("charging") and not self.docked:
+            self.set_docked(True, "charging")
+
+    def set_docked(self, docked, why):
+        if docked == self.docked:
+            return
+        if not docked:
+            current = (pactl("get-default-sink") or "").strip()
+            if current and not current.startswith(JABRA_SINK_PREFIX):
+                self.prev_sink = current
+        self.docked = docked
+        save_state(docked, self.prev_sink)
+        log("headset {} ({})".format("docked" if docked else "off cradle", why))
+
+    def persist_initial(self):
+        """Write the startup guess out if nothing is on disk yet.
+
+        Without this the first run leaves no file, so a restart guesses again
+        instead of carrying forward what it learned.
+        """
+        if not os.path.exists(STATE):
+            save_state(self.docked, self.prev_sink)
+
+    def apply(self, force=False):
+        self.apply_source(force)
+        self.apply_sink()
+
+    def apply_sink(self):
+        current = (pactl("get-default-sink") or "").strip() or None
+        want, reason = choose_sink(list_sinks(), self.docked, current,
+                                   self.prev_sink)
+        if want is None or want == current:
+            if reason != self.last_sink_reason:
+                log("output: " + reason)
+                self.last_sink_reason = reason
+            return
+        if self.dry_run:
+            log("would set default sink -> {} ({}); current {}".format(
+                want, reason, current or "?"))
+        elif pactl("set-default-sink", want) is not None:
+            log("default sink -> {} ({})".format(want, reason))
+        self.last_sink_reason = reason
+
+    def apply_source(self, force=False):
+        names = list_sources()
+        want, reason = choose(names, self.docked, self.stale, self.jabra_known)
+        if want is None:
+            if reason != self.last_reason:
+                log(reason)
+                self.last_reason = reason
+            return
+        current = (pactl("get-default-source") or "").strip()
+        if want == current and not force:
+            self.applied, self.last_reason = want, reason
+            return
+        if self.dry_run:
+            log("would set default source -> {} ({}); current {}".format(
+                want, reason, current or "?"))
+        else:
+            if pactl("set-default-source", want) is not None:
+                log("default source -> {} ({})".format(want, reason))
+        self.applied, self.last_reason = want, reason
+
+
+# ----------------------------------------------------------------------- loop
+
+def handle_hid(sel, data):
+    if len(data) > 6 and data[5] == DOCK_GROUP:
+        if data[6] == DOCK_DOCKED:
+            sel.set_docked(True, "HID 0d 01")
+            sel.apply()
+        elif data[6] == DOCK_UNDOCKED:
+            sel.set_docked(False, "HID 0d 02")
+            sel.apply()
+
+
+def run(sel):
+    hid_path, hid_fd = None, None
+    sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    last_cache = 0.0
+    last_resync = 0.0
+    last_hid_try = 0.0
+    hid_err_logged = None
+    sel.refresh_battery()
+    sel.persist_initial()
+    sel.apply(force=True)
+
+    try:
+        while True:
+            if hid_fd is None and time.time() - last_hid_try >= HID_REOPEN_S:
+                last_hid_try = time.time()
+                hid_path = find_jabra_hidraw()
+                if hid_path:
+                    try:
+                        hid_fd = os.open(hid_path, os.O_RDONLY | os.O_NONBLOCK)
+                        log("watching {}".format(hid_path))
+                        hid_err_logged = None
+                    except OSError as e:
+                        if str(e) != hid_err_logged:
+                            log("cannot open {}: {} (retrying)".format(hid_path, e))
+                            hid_err_logged = str(e)
+                        hid_fd = None
+
+            watch = [f for f in (hid_fd, sub.stdout) if f is not None]
+            try:
+                ready, _, _ = select.select(watch, [], [], 0.5)
+            except (OSError, ValueError):
+                ready = []
+
+            if hid_fd is not None and hid_fd in ready:
+                try:
+                    handle_hid(sel, os.read(hid_fd, 64))
+                except OSError as e:
+                    # The KVM pulling the hub out lands here as EIO. Drop the fd
+                    # and let the top of the loop find the node again when the
+                    # base comes back.
+                    if e.errno not in (errno.EIO, errno.ENODEV):
+                        log("hid read error: {}".format(e))
+                    else:
+                        log("{} went away; will reopen".format(hid_path))
+                    os.close(hid_fd)
+                    hid_fd = None
+
+            if sub.stdout is not None and sub.stdout in ready:
+                line = sub.stdout.readline()
+                if line == "":
+                    log("pactl subscribe ended; restarting")
+                    sub = subprocess.Popen(["pactl", "subscribe"],
+                                           stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL,
+                                           text=True, bufsize=1)
+                elif ("on source #" in line or "on sink #" in line
+                      or "on server" in line):
+                    sel.apply()
+
+            now = time.time()
+            if now - last_cache >= CACHE_POLL_S:
+                last_cache = now
+                before = (sel.docked, sel.stale, sel.jabra_known)
+                sel.refresh_battery()
+                if (sel.docked, sel.stale, sel.jabra_known) != before:
+                    sel.apply()
+            if now - last_resync >= RESYNC_S:
+                last_resync = now
+                sel.apply()
+    finally:
+        if hid_fd is not None:
+            os.close(hid_fd)
+        sub.terminate()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--once", action="store_true",
+                    help="decide and apply once, then exit")
+    ap.add_argument("--status", action="store_true",
+                    help="print the decision without changing anything")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="log what would be set, but do not set it")
+    args = ap.parse_args()
+
+    sel = Selector(dry_run=args.dry_run or args.status)
+    sel.refresh_battery()
+
+    if args.status:
+        names = list_sources()
+        want, reason = choose(names, sel.docked, sel.stale, sel.jabra_known)
+        print("headset:  {}".format(
+            "absent" if not sel.jabra_known else
+            ("docked" if sel.docked else ("off cradle, asleep" if sel.stale
+                                          else "off cradle, awake"))))
+        print("sources:  {}".format(", ".join(names) or "(none)"))
+        print("current:  {}".format((pactl("get-default-source") or "?").strip()))
+        print("want:     {}  [{}]".format(want or "(leave alone)", reason))
+        sinks = list_sinks()
+        cur_sink = (pactl("get-default-sink") or "").strip() or None
+        want_sink, sink_reason = choose_sink(sinks, sel.docked, cur_sink,
+                                             sel.prev_sink)
+        print("sinks:    {}".format(", ".join(sinks) or "(none)"))
+        print("current:  {}".format(cur_sink or "?"))
+        print("want:     {}  [{}]".format(want_sink or "(leave alone)", sink_reason))
+        print("restore:  {}".format(sel.prev_sink or "(none; speakers)"))
+        return 0
+
+    if args.once:
+        sel.apply(force=True)
+        return 0
+
+    run(sel)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
