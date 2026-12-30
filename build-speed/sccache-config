@@ -1,0 +1,4 @@
+# ~/.config/sccache/config (symlink to life/devtools/desktop-bin/build-speed/sccache-config)
+[cache.disk]
+dir = "/home/you/.cache/sccache"
+size = 21474836480

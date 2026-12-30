@@ -1,0 +1,15 @@
+[Unit]
+Description=Turn off the GPU RGB LED (Gigabyte GTX 1080 Ti, via OpenRGB) at boot and after resume
+After=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root QT_QPA_PLATFORM=offscreen
+ExecStartPre=/sbin/modprobe i2c-dev
+# The card's I2C buses appear only once the nvidia driver has loaded.
+ExecStartPre=/bin/sh -c 'for i in $(seq 90); do grep -qs NVIDIA /sys/class/i2c-adapter/*/name && exit 0; sleep 1; done; exit 1'
+ExecStart=/opt/openrgb/AppRun --noautoconnect -d "Gigabyte GTX1080 Ti 11G" -m Direct -c 000000
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

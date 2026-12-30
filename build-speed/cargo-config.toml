@@ -1,0 +1,11 @@
+# ~/.cargo/config.toml (symlink to life/devtools/desktop-bin/build-speed/cargo-config.toml, todo vyce).
+# Machine-wide cargo settings. See README.md there for the measurements.
+
+[build]
+# One compile cache (~/.cache/sccache) for every project and Sapling share. Skip it once: RUSTC_WRAPPER= cargo build
+rustc-wrapper = "/home/you/.local/bin/rustc-sccache"
+
+# No linker setting on purpose: since Rust 1.90, x86_64-unknown-linux-gnu links with the bundled lld by default.
+# mold saved only 0.2 s per link over it, and adding a flag changes RUSTFLAGS, which is part of
+# rent_vs_buy_fire's engine-cache key. If one is ever added, put it under [target.x86_64-unknown-linux-gnu],
+# never [build], or wasm32 builds break.

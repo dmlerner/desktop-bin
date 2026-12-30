@@ -1,0 +1,6 @@
+[Unit]
+Description=Record boot timing once boot has settled
+[Timer]
+OnStartupSec=10min
+[Install]
+WantedBy=timers.target

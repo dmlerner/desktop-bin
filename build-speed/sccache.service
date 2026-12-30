@@ -1,0 +1,25 @@
+# Source: life/devtools/desktop-bin/build-speed/ (install.sh copies it; todo vyce)
+[Unit]
+Description=sccache server: shared Rust compile cache for every project and Sapling share
+# Never give up: see ExecStartPre.
+StartLimitIntervalSec=0
+
+[Service]
+# Its own unit, because a server auto-started by cargo lives in that job's cgroup and dies with the job,
+# under any other build using it. The server runs the real rustc for cache misses, so it stays in the
+# Claude-run slice (6 cores, 13 G): anywhere else, runs would escape that budget through it.
+Slice=todoruns.slice
+Nice=10
+Environment=SCCACHE_NO_DAEMON=1 SCCACHE_IDLE_TIMEOUT=0
+# While this server is down, any cargo auto-starts a stray one that takes the port. Stop it first; builds using
+# it fall back to compiling locally (rustc-sccache).
+ExecStartPre=-/usr/bin/sccache --stop-server
+# START_SERVER only here: with it set, --stop-server above is refused.
+ExecStart=/usr/bin/env SCCACHE_START_SERVER=1 /usr/bin/sccache
+Restart=always
+RestartSec=2
+# An OOM-killed rustc fails that one compile, not the server.
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target

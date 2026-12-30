@@ -1,0 +1,13 @@
+#!/bin/sh
+# cargo's rustc-wrapper (~/.cargo/config.toml): compile through the shared sccache.
+#
+# sccache puts every CARGO_* variable in its cache key, so a build that sets CARGO_TARGET_DIR (beancount's
+# commit gate, many Claude runs) never shared a compile with another directory: 0 of 24 hits, 20 of 24
+# without it. Registry and git crates don't read these, so drop them there; project crates keep them.
+case "$CARGO_MANIFEST_DIR" in
+  "$HOME"/.cargo/*) unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_NET_OFFLINE CARGO_TERM_COLOR ;;
+esac
+# If the server dies mid-build, compile locally instead of failing.
+export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+[ -x /usr/bin/sccache ] && exec /usr/bin/sccache "$@"
+exec "$@"

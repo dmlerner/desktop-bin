@@ -1,0 +1,5 @@
+[Unit]
+Description=Record this boot's timing
+[Service]
+Type=oneshot
+ExecStart=%h/bin/boot-log
